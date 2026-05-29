@@ -293,9 +293,9 @@ input:checked + .toggle-track::before { transform: translateX(18px); }
   transform: translateY(100%); transition: transform .35s cubic-bezier(.32,.72,0,1);
 }
 #queue-sheet.open { transform: translateY(0); }
-#queue-backdrop { position: absolute; inset: 0; background: rgba(0,0,0,.6); backdrop-filter: blur(4px); }
+#queue-backdrop { position: absolute; inset: 0; z-index: 0; background: rgba(0,0,0,.6); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
 #queue-panel {
-  position: absolute; bottom: 0; left: 0; right: 0;
+  position: absolute; bottom: 0; left: 0; right: 0; z-index: 1;
   background: var(--bg2); border-radius: 20px 20px 0 0; padding: 0 16px;
   max-height: 75vh; overflow-y: auto; -webkit-overflow-scrolling: touch;
 }
@@ -592,6 +592,22 @@ let streamCache  = {}; // videoId → {url, exp}
 let songCache    = {}; // videoId → song meta
 let searchDebounce = null;
 let currentFilter  = 'all';
+
+// Song registry: avoids JSON.stringify in onclick attrs which breaks on quotes/apostrophes.
+// _songRegistry maps slotId → { song, queue, idx }; onclick uses _play(slotId).
+let _regCounter = 0;
+const _songRegistry = {};
+function _reg(song, queueArr, idx) {
+  const id = ++_regCounter;
+  _songRegistry[id] = { song, queue: queueArr || null, idx: idx || 0 };
+  return id;
+}
+function _play(slotId) {
+  const slot = _songRegistry[slotId];
+  if (!slot) return;
+  if (slot.queue) playQueue(slot.queue, slot.idx);
+  else playSingle(slot.song);
+}
 let currentRegion  = 'US';
 let likedSongs   = {};
 let history_     = [];
@@ -669,16 +685,36 @@ async function apiFetch(path, retries = 2) {
 async function getStream(videoId) {
   const cached = streamCache[videoId];
   if (cached && cached.exp > Date.now()) return cached.url;
-  const data = await apiFetch(`/api/v1/videos/${videoId}`);
-  if (data.error) throw new Error(data.error);
+
+  // Try with ?local=true first — Invidious returns /videoplayback proxy URLs
+  // which have Access-Control-Allow-Origin: * (direct googlevideo URLs return 403).
+  let data = null;
+  try {
+    data = await apiFetch(`/api/v1/videos/${videoId}?local=true`);
+    if (data.error) data = null; // companion down — fall through
+  } catch(e) { data = null; }
+
+  // Fallback: fetch without local, wrap googlevideo URL in CORS proxy
+  if (!data) {
+    data = await apiFetch(`/api/v1/videos/${videoId}`);
+    if (data.error) throw new Error(data.error);
+  }
+
   const formats = (data.adaptiveFormats || []).filter(f => f.type && f.type.startsWith('audio/'));
-  // Prefer mp4a (AAC) highest bitrate, fallback to opus
   const aac  = formats.filter(f => f.type.includes('mp4a')).sort((a,b) => (b.bitrate||0) - (a.bitrate||0));
   const opus = formats.filter(f => f.type.includes('opus')).sort((a,b)  => (b.bitrate||0) - (a.bitrate||0));
   const best = (aac[0] || opus[0]);
   if (!best) throw new Error('No audio stream');
-  const url = best.url;
-  streamCache[videoId] = { url, exp: Date.now() + 20 * 60 * 1000 };
+
+  let url = best.url;
+  if (url.includes('googlevideo.com')) {
+    // Direct CDN — wrap in CORS proxy as fallback
+    url = `https://corsproxy.io/?${encodeURIComponent(url)}`;
+  } else {
+    // Invidious proxy — force https to avoid mixed-content
+    url = url.replace(/^http:\/\//, 'https://');
+  }
+  streamCache[videoId] = { url, exp: Date.now() + 18 * 60 * 1000 };
   return url;
 }
 
@@ -735,9 +771,11 @@ function renderSearchResults(results, q) {
     if (videos.length) {
       html += `<div class="section-hd">Songs <span style="color:var(--accent);font-size:11px">${videos.length}</span></div>`;
       const show = currentFilter === 'all' ? videos.slice(0, preview) : videos;
-      show.forEach(v => { html += songRowHtml(normVideo(v)); });
+      const normVideos = videos.map(normVideo);
+      show.forEach((v, i) => { html += songRowHtml(normVideo(v), normVideos, i); });
       if (currentFilter === 'all' && videos.length > preview) {
-        html += `<div class="see-all-row" style="text-align:center;padding:10px 0;font-size:13px;color:var(--accent);cursor:pointer" onclick="expandSection(this, ${JSON.stringify(videos.slice(preview).map(normVideo))})">See all ${videos.length - preview} more songs</div>`;
+        const seeAllSlot = _reg(null, normVideos.slice(preview), 0);
+        html += `<div class="see-all-row" style="text-align:center;padding:10px 0;font-size:13px;color:var(--accent);cursor:pointer" data-see-all="${seeAllSlot}" onclick="expandSection(this, ${seeAllSlot})">See all ${videos.length - preview} more songs</div>`;
       }
     }
   }
@@ -765,11 +803,14 @@ function renderSearchResults(results, q) {
   container.innerHTML = html;
 }
 
-function expandSection(el, songs) {
+function expandSection(el, slotId) {
+  const slot = _songRegistry[slotId];
+  if (!slot) return;
+  const songs = slot.queue || [];
   const frag = document.createDocumentFragment();
-  songs.forEach(s => {
+  songs.forEach((s, i) => {
     const div = document.createElement('div');
-    div.innerHTML = songRowHtml(s);
+    div.innerHTML = songRowHtml(s, songs, i);
     frag.appendChild(div.firstElementChild);
   });
   el.replaceWith(frag);
@@ -806,7 +847,8 @@ async function openPlaylist(playlistId, title) {
     const container = document.getElementById('search-results');
     if (!videos.length) { container.innerHTML = `<div class="no-results">Empty playlist.</div>`; return; }
     let html = `<div class="section-hd">${esc(title)} · ${videos.length} tracks</div>`;
-    html += `<div class="song-item" style="justify-content:center" onclick="playQueue(${JSON.stringify(videos)}, 0)">
+    const playAllSlot = _reg(videos[0], videos, 0);
+    html += `<div class="song-item" style="justify-content:center" onclick="_play(${playAllSlot})">
       <div style="background:var(--accent-grad);color:#000;font-size:13px;font-weight:600;padding:10px 24px;border-radius:20px">▶ Play All</div>
     </div>`;
     videos.forEach((v, i) => { html += songRowHtml(v, videos, i); });
@@ -849,8 +891,9 @@ function renderDiscover(items) {
   const rest = songs.slice(1);
   const albums = songs.filter((_, i) => i % 5 === 0).slice(0, 8);
 
+  const heroSlot = _reg(hero, songs, 0);
   let html = `
-  <div class="hero-card" onclick='playQueue(${JSON.stringify(songs)}, 0)'>
+  <div class="hero-card" onclick="_play(${heroSlot})">
     <img class="hero-img" src="${esc(hero.image)}" alt="" onerror="this.src='icon-512.png'">
     <div class="hero-overlay">
       <div class="hero-eyebrow">Trending Now</div>
@@ -862,7 +905,8 @@ function renderDiscover(items) {
   html += `<div class="section-title">Featured Albums</div>
   <div class="album-scroll">`;
   albums.forEach(s => {
-    html += `<div class="album-card" onclick='playQueue(${JSON.stringify([s])}, 0)'>
+    const albumSlot = _reg(s, [s], 0);
+    html += `<div class="album-card" onclick="_play(${albumSlot})">
       <img class="album-art" src="${esc(s.image)}" alt="" onerror="this.src='icon-512.png'">
       <div class="album-name">${esc(s.title)}</div>
       <div class="album-ch">${esc(s.artist)}</div>
@@ -914,8 +958,8 @@ function normVideo(v) {
 function songRowHtml(s, queueArr, idx) {
   const isNow = nowSong && nowSong.id === s.id;
   const eq = isNow ? `<div class="eq-bars ${playing ? 'active' : 'paused-bars'}"><span></span><span></span><span></span></div>` : '';
-  const q  = queueArr ? `playQueue(${JSON.stringify(queueArr)}, ${idx})` : `playSingle(${JSON.stringify(s)})`;
-  return `<div class="song-item" onclick="${q}">
+  const slotId = _reg(s, queueArr || null, idx || 0);
+  return `<div class="song-item" data-id="${esc(s.id)}" onclick="_play(${slotId})">
     <img class="song-thumb" src="${esc(s.image)}" alt="" onerror="this.src='icon-192.png'">
     <div class="song-info">
       <div class="song-title${isNow ? ' now' : ''}">${esc(s.title)}</div>
